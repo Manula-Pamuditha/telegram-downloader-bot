@@ -1,18 +1,31 @@
-# Telegram Link Downloader Bot (private use)
-# Configuration is read from a .env file as in .env.example).
+"""
+Telegram Link Downloader Bot (private use)
+
+Send the bot a direct download link (and optionally a filename). It downloads
+the file on your machine, uploads it to the chat as a Telegram document with a
+link back to the original URL, then deletes the local copy.
+
+While working, it shows one status message that updates at 25/50/75/100% for
+the download and again for the upload, and removes that message when finished.
+
+Configuration is read from a .env file (see .env.example).
+"""
 
 import asyncio
+import html
 import logging
 import os
 import re
 import shutil
 import tempfile
+import uuid
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 import httpx
 from dotenv import load_dotenv
 from telegram import Update
+from telegram.error import TelegramError
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -27,7 +40,7 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
     level=logging.INFO,
 )
-# httpx logs every request URL at INFO level, which can leak tokens in URLs
+# httpx logs every request URL at INFO level, which would leak the bot token
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("downloader-bot")
 
@@ -41,8 +54,16 @@ ALLOWED_USER_IDS = {
 MAX_FILE_MB = int(os.getenv("MAX_FILE_MB", "50"))  # Telegram Bot API upload limit
 MAX_BYTES = MAX_FILE_MB * 1024 * 1024
 
+# Small files without a custom name can be handed to Telegram as a plain URL
+# (Telegram fetches it itself, no download/upload on your machine).
+# Telegram only allows this up to 20 MB. Set to 0 to disable.
+DIRECT_URL_MAX_MB = int(os.getenv("DIRECT_URL_MAX_MB", "20"))
+DIRECT_URL_MAX_BYTES = DIRECT_URL_MAX_MB * 1024 * 1024
+
 DOWNLOAD_FOLDER = Path(os.getenv("DOWNLOAD_FOLDER", "downloads"))
 DOWNLOAD_FOLDER.mkdir(parents=True, exist_ok=True)
+
+API_BASE = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
 # One queue (and one worker task) per user: a user's jobs run one at a time,
 # different users run concurrently.
@@ -88,30 +109,141 @@ def valid_url(url: str) -> bool:
     return parsed.scheme in ("http", "https") and bool(parsed.netloc)
 
 
-async def download_file(url: str, dest: Path) -> None:
-    """Stream a URL to disk, enforcing the size limit."""
+def build_caption(filename: str, url: str) -> str:
+    """HTML caption: filename + a clickable link to the original download URL.
+    (The href doesn't count toward Telegram's 1024-character caption limit.)"""
+    return f'{html.escape(filename)}\n<a href="{html.escape(url, quote=True)}">Original link</a>'
+
+
+async def safe_edit(msg, text: str) -> None:
+    """Edit a message, never letting a failed edit break the job."""
+    try:
+        await msg.edit_text(text)
+    except TelegramError as e:
+        logger.debug("Status edit failed: %s", e)
+
+
+class StageReporter:
+    """Edits one status message at 25 / 50 / 75 / 100 %."""
+
+    def __init__(self, status, title: str, filename: str):
+        self.status = status
+        self.title = title
+        self.filename = filename
+        self.last = 0
+        self.unknown_shown = False
+
+    def _text(self, body: str) -> str:
+        return f"{self.title}\n{self.filename}\n{body}"
+
+    async def start(self) -> None:
+        self.last = 0
+        await safe_edit(self.status, self._text("Progress: 0%"))
+
+    async def update(self, done: int, total: int | None) -> None:
+        if not total:  # server didn't tell us the size, so no percentages
+            if not self.unknown_shown:
+                self.unknown_shown = True
+                await safe_edit(self.status, self._text("Size unknown, please wait..."))
+            return
+        stage = min(done * 100 // total, 100) // 25 * 25
+        if stage > self.last:
+            self.last = stage
+            await safe_edit(self.status, self._text(f"Progress: {stage}%"))
+
+    async def finish(self) -> None:
+        if self.last < 100:
+            self.last = 100
+            await safe_edit(self.status, self._text("Progress: 100%"))
+
+
+async def get_remote_size(url: str) -> int | None:
+    """Ask the server how big the file is (None if it won't say)."""
+    try:
+        async with httpx.AsyncClient(
+            follow_redirects=True, timeout=httpx.Timeout(10.0)
+        ) as client:
+            r = await client.head(url)
+        length = r.headers.get("content-length")
+        if r.status_code < 400 and length and length.isdigit():
+            return int(length)
+    except httpx.HTTPError:
+        pass
+    return None
+
+
+async def download_file(url: str, dest: Path, on_progress) -> None:
+    """Stream a URL to disk, enforcing the size limit and reporting progress."""
     timeout = httpx.Timeout(30.0, read=60.0)
     async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client:
         async with client.stream("GET", url) as response:
             response.raise_for_status()
 
             length = response.headers.get("content-length")
-            if length and length.isdigit() and int(length) > MAX_BYTES:
+            total = int(length) if length and length.isdigit() else None
+            if total and total > MAX_BYTES:
                 raise FileTooLarge()
 
-            total = 0
+            done = 0
             with open(dest, "wb") as f:
                 async for chunk in response.aiter_bytes(64 * 1024):
-                    total += len(chunk)
-                    if total > MAX_BYTES:
+                    done += len(chunk)
+                    if done > MAX_BYTES:
                         raise FileTooLarge()
                     f.write(chunk)
+                    await on_progress(done, total)
+
+
+async def upload_document(chat_id: int, path: Path, filename: str, caption: str, on_progress) -> None:
+    """Upload a file through the Bot API's sendDocument, streaming the body so
+    we can report how many bytes have been sent."""
+    boundary = uuid.uuid4().hex
+
+    def field(name: str, value) -> bytes:
+        return (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
+        ).encode("utf-8")
+
+    fields = field("chat_id", chat_id) + field("caption", caption) + field("parse_mode", "HTML")
+    file_head = (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="document"; '
+        f'filename="{filename}"\r\nContent-Type: application/octet-stream\r\n\r\n'
+    ).encode("utf-8")
+    tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
+    size = path.stat().st_size
+
+    async def body():
+        yield fields
+        yield file_head
+        sent = 0
+        with open(path, "rb") as f:
+            while chunk := f.read(64 * 1024):
+                yield chunk
+                sent += len(chunk)
+                await on_progress(sent, size)
+        yield tail
+
+    headers = {
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "Content-Length": str(len(fields) + len(file_head) + size + len(tail)),
+    }
+    timeout = httpx.Timeout(30.0, read=300.0, write=300.0)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.post(f"{API_BASE}/sendDocument", content=body(), headers=headers)
+
+    try:
+        data = resp.json()
+    except ValueError:
+        raise RuntimeError(f"Telegram returned HTTP {resp.status_code}")
+    if not data.get("ok"):
+        raise RuntimeError(data.get("description", "upload failed"))
 
 
 # ------------------------------------------------------------------ jobs ----
 async def process_job(url: str, requested_name: str | None, update: Update) -> None:
     message = update.message
     workdir: Path | None = None
+    status = None
 
     try:
         if not valid_url(url):
@@ -125,23 +257,35 @@ async def process_job(url: str, requested_name: str | None, update: Update) -> N
             )
             return
 
-        # A private temp folder per job avoids filename collisions
+        caption = build_caption(filename, url)
+        status = await message.reply_text("Preparing your file...")
+
+        # Shortcut: let Telegram fetch small files itself. Telegram uses the
+        # URL's own filename, so this is skipped when you asked for a custom name.
+        if not requested_name and DIRECT_URL_MAX_BYTES > 0:
+            size = await get_remote_size(url)
+            if size is not None and size <= DIRECT_URL_MAX_BYTES:
+                await safe_edit(status, "Asking Telegram to fetch the file directly...")
+                try:
+                    await message.reply_document(
+                        document=url, caption=caption, parse_mode="HTML"
+                    )
+                    return
+                except TelegramError as e:
+                    logger.info("Direct send failed (%s), falling back to download", e)
+
         workdir = Path(tempfile.mkdtemp(prefix="job_", dir=DOWNLOAD_FOLDER))
         local_path = workdir / filename
 
-        await message.reply_text(f"Downloading as: {filename}")
-        await download_file(url, local_path)
+        down = StageReporter(status, "Your file is being downloaded...", filename)
+        await down.start()
+        await download_file(url, local_path, down.update)
+        await down.finish()
 
-        await message.reply_text("Download finished. Uploading to Telegram...")
-        with open(local_path, "rb") as f:
-            await message.reply_document(
-                document=f,
-                filename=filename,
-                caption=filename,
-                read_timeout=300,
-                write_timeout=300,
-                connect_timeout=30,
-            )
+        up = StageReporter(status, "Your file is being uploaded...", filename)
+        await up.start()
+        await upload_document(message.chat_id, local_path, filename, caption, up.update)
+        await up.finish()
 
     except FileTooLarge:
         await message.reply_text(
@@ -150,11 +294,16 @@ async def process_job(url: str, requested_name: str | None, update: Update) -> N
     except httpx.HTTPStatusError as e:
         await message.reply_text(f"Error: the server responded with HTTP {e.response.status_code}.")
     except httpx.HTTPError as e:
-        await message.reply_text(f"Error: download failed ({type(e).__name__}).")
+        await message.reply_text(f"Error: transfer failed ({type(e).__name__}).")
     except Exception as e:
         logger.exception("Unexpected error while processing %s", url)
         await message.reply_text(f"Error: {e}")
     finally:
+        if status is not None:
+            try:
+                await status.delete()
+            except TelegramError:
+                pass
         if workdir is not None:
             shutil.rmtree(workdir, ignore_errors=True)
 

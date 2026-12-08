@@ -95,16 +95,23 @@ My Zip File
 - **Without a name:** just send the link, and the filename from the URL is used.
 - **Several links:** send them one message at a time. They're queued and processed in order.
 
+**Progress:** while a file is processed, the bot shows one status message that updates at 25%, 50%, 75% and 100% for the download, then again for the upload. The message is deleted when the upload finishes. If the server doesn't report a file size, it shows "Size unknown" instead of percentages.
+
+**Original link:** every uploaded file has a clickable "Original link" in its caption.
+
+**Direct mode:** for small files (up to `DIRECT_URL_MAX_MB`) sent without a custom name, the bot just hands Telegram the URL and Telegram fetches it, with no download or upload on your machine. Telegram keeps the URL's own filename in this mode, and if Telegram can't fetch the link the bot falls back to the normal download and upload.
+
 Commands: `/start` or `/help` for instructions, `/id` to see your user ID.
 
 ## Settings (`.env`)
 
-| Variable | Default     | Description |
-|---|-------------|---|
-| `BOT_TOKEN` | (required)  | Token from @BotFather |
-| `ALLOWED_USER_IDS` | (empty)     | Comma-separated Telegram user IDs allowed to use the bot |
-| `MAX_FILE_MB` | `50`        | Reject files larger than this |
+| Variable | Default | Description |
+|---|---|---|
+| `BOT_TOKEN` | (required) | Token from @BotFather |
+| `ALLOWED_USER_IDS` | (empty) | Comma-separated Telegram user IDs allowed to use the bot |
+| `MAX_FILE_MB` | `50` | Reject files larger than this |
 | `DOWNLOAD_FOLDER` | `downloads` | Temporary folder, emptied after each upload |
+| `DIRECT_URL_MAX_MB` | `20` | Files up to this size (with no custom name) are sent to Telegram as a plain URL; `0` disables |
 
 ## Limitations
 
